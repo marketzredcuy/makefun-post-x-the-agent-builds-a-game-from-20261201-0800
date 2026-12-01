@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>POSKILAT: Kilat di Jalan Senja</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #1a0b2e; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; width: min(100vw, 56.25vh); height: min(100vh, 177.78vw); }
+</style>
+</head>
+<body>
+<canvas id="game" width="720" height="1280"></canvas>
+<script>
+"use strict";
+// POSKILAT: Kilat di Jalan Senja — a tiny browser courier game.
+// Engine: RUSHLINE — seeded procedural traffic + sequential delivery contracts + sunset lighting.
+// All art is procedural on canvas. No external assets, no network.
+// Demo/autopilot: open with ?demo=1&seed=20261201 — deterministic, plays itself perfectly.
+// Human controls: ArrowLeft / ArrowRight (or A / D) to switch lanes. R to restart.
+(function () {
+  var canvas = document.getElementById("game");
+  var ctx = canvas.getContext("2d");
+  var W = 720, H = 1280;
+
+  var params = new URLSearchParams(location.search);
+  var DEMO = params.get("demo") === "1";
+  var SEED = parseInt(params.get("seed") || "20261201", 10) || 20261201;
+
+  // --- seeded RNG (mulberry32) — the whole run is a pure function of SEED ---
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  var rng = mulberry32(SEED);
+
+  // --- missions: one themed world, sequential contracts, traffic gets denser ---
+  var MISSIONS = [
+    { name: "Paket Kopi",     sign: "KOPI SENJA",   length: 1000, color: "#ff9f43" },
+    { name: "Paket Buku",     sign: "TOKO BUKU",    length: 1200, color: "#54a0ff" },
+    { name: "Paket Laundry",  sign: "LAUNDRY KILAT", length: 1400, color: "#1dd1a1" },
+    { name: "Paket Kue",      sign: "KUE SENJA",    length: 1600, color: "#f368e0" },
+    { name: "Paket Festival", sign: "FESTIVAL",     length: 1800, color: "#ff6b81" }
+  ];
+  var TOTAL_LENGTH = 0;
+  for (var i = 0; i < MISSIONS.length; i++) TOTAL_LENGTH += MISSIONS[i].length;
+
+  // --- road ---
+  var ROAD_LEFT = 96, ROAD_RIGHT = 624;
+  var LANES = [186, 360, 534]; // lane centers
+  var PLAYER_Y = 1050;
+  var SPEED_BASE = 520;
+
+  // --- state ---
+  var state;
+  function reset() {
+    rng = mulberry32(SEED);
+    state = {
+      mission: 0, dist: 0, totalDist: 0, score: 0, lives: 3,
+      playerLane: 1, playerX: LANES[1], invuln: 0, shake: 0,
+      obstacles: [], packages: [], doors: [], buildings: [],
+      spawnT: 0, packageSpawned: false, doorSpawned: false,
+      time: 0, won: false, over: false, winT: 0,
+      delivered: [], confetti: [], msg: "", msgT: 0, nearMiss: 0
+    };
+    for (var b = 0; b < 8; b++) {
+      state.buildings.push({ side: b % 2 === 0 ? "L" : "R", y: b * 170 - 80, h: 120 + rng() * 60, hue: rng() });
+    }
+  }
+  reset();
+
+  function mission() { return MISSIONS[state.mission]; }
+  function speed() { return SPEED_BASE + state.mission * 40; }
+  function spawnInterval() { return Math.max(0.34, 0.62 - state.mission * 0.06); }
+
+  // --- spawning: never block all 3 lanes in one band, so a perfect run always exists ---
+  function spawnRow() {
+    var lanes = [0, 1, 2];
+    // shuffle with seeded rng
+    for (var i = lanes.length - 1; i > 0; i--) {
+      var j = Math.floor(rng() * (i + 1));
+      var t = lanes[i]; lanes[i] = lanes[j]; lanes[j] = t;
+    }
+    var count = rng() < 0.55 ? 1 : 2; // 1 or 2 obstacles, always one lane free
+    for (var k = 0; k < count; k++) {
+      var lane = lanes[k];
+      var roll = rng();
+      var ob;
+      if (roll < 0.55) ob = { kind: "car", w: 118, h: 185, v: 60 + rng() * 90, color: ["#e84118", "#0097e6", "#e1b12c", "#8e44ad"][Math.floor(rng() * 4)] };
+      else if (roll < 0.8) ob = { kind: "bus", w: 128, h: 265, v: 40 + rng() * 50, color: "#273c75" };
+      else ob = { kind: "hole", w: 112, h: 58, v: 0, color: "#1e272e" };
+      ob.lane = lane; ob.x = LANES[lane]; ob.y = -160 - rng() * 120;
+      state.obstacles.push(ob);
+    }
+  }
+
+  // --- autopilot: pure function of state, no randomness — deterministic ---
+  function autopilot() {
+    function clearance(lane) {
+      var best = 9999;
+      for (var i = 0; i < state.obstacles.length; i++) {
+        var o = state.obstacles[i];
+        if (o.lane !== lane) continue;
+        var dy = (o.y + o.h / 2) - PLAYER_Y;
+        if (dy > -140 && dy < best) best = dy;
+      }
+      return best;
+    }
+    function packageLane() {
+      for (var i = 0; i < state.packages.length; i++) {
+        var p = state.packages[i];
+        var dy = p.y - PLAYER_Y;
+        if (dy > -500 && dy < 60) return p.lane;
+      }
+      return -1;
+    }
+    var cur = state.playerLane;
+    var curClear = clearance(cur);
+    var pkg = packageLane();
+    if (pkg >= 0 && pkg !== cur && clearance(pkg) > 260) { state.playerLane = pkg; return; }
+    if (curClear > 380) return; // current lane is safe, stay
+    var bestLane = cur, bestScore = curClear;
+    for (var l = 0; l < 3; l++) {
+      if (l === cur) continue;
+      var c = clearance(l);
+      var score = c + (l === pkg ? 500 : 0);
+      if (score > bestScore + 40) { bestScore = score; bestLane = l; }
+    }
+    // only switch if the target lane is clear close-up (no side-swipe)
+    if (bestLane !== cur && clearance(bestLane) > 230) state.playerLane = bestLane;
+  }
+
+  function collide(a, b) {
+    return Math.abs(a.x - b.x) < (a.w + b.w) / 2 - 14 &&
+           Math.abs(a.y - b.y) < (a.h + b.h) / 2 - 14;
+  }
+
+  function showMsg(text) { state.msg = text; state.msgT = 1.6; }
+
+  // --- fixed-step update: 1/60 s per step, deterministic for a given SEED ---
+  var DT = 1 / 60;
+  function update() {
+    if (state.won) {
+      state.winT += DT; state.time += DT;
+      for (var c = 0; c < state.confetti.length; c++) {
+        var p = state.confetti[c];
+        p.y += p.vy * DT; p.x += p.vx * DT; p.rot += p.vr * DT;
+      }
+      return;
+    }
+    if (state.over) return;
+    state.time += DT;
+    var spd = speed();
+    var step = spd * DT;
+    state.dist += step;
+    state.totalDist += step;
+    state.score += step * 0.06;
+
+    if (DEMO) autopilot();
+
+    // smooth lane change
+    var targetX = LANES[state.playerLane];
+    var dx = targetX - state.playerX;
+    var maxMove = 950 * DT;
+    state.playerX += Math.max(-maxMove, Math.min(maxMove, dx));
+
+    // spawn traffic
+    state.spawnT -= DT;
+    if (state.spawnT <= 0) { spawnRow(); state.spawnT = spawnInterval(); }
+
+    // package: one per mission, at ~55% of the mission
+    if (!state.packageSpawned && state.dist >= mission().length * 0.55) {
+      state.packageSpawned = true;
+      state.packages.push({ lane: Math.floor(rng() * 3), x: 0, y: -80, w: 64, h: 64, bob: 0 });
+      var pk = state.packages[state.packages.length - 1];
+      pk.x = LANES[pk.lane];
+    }
+    // door: at the end of the mission
+    if (!state.doorSpawned && state.dist >= mission().length) {
+      state.doorSpawned = true;
+      state.doors.push({ x: 360, y: -140, w: 420, h: 150 });
+    }
+
+    // move world down (road scrolls toward the player)
+    function scroll(list, extra) {
+      for (var i = list.length - 1; i >= 0; i--) {
+        var o = list[i];
+        o.y += (spd - (o.v || 0)) * DT + (extra || 0);
+        if (o.y > H + 320) list.splice(i, 1);
+      }
+    }
+    scroll(state.obstacles);
+    scroll(state.packages);
+    scroll(state.doors);
+    for (var b = 0; b < state.buildings.length; b++) {
+      var bd = state.buildings[b];
+      bd.y += spd * DT * 0.9;
+      if (bd.y > H + 120) { bd.y -= 8 * 170; bd.hue = rng(); }
+    }
+
+    // package pickup
+    for (var pi = state.packages.length - 1; pi >= 0; pi--) {
+      var p = state.packages[pi];
+      p.bob += DT * 6;
+      if (Math.abs(p.x - state.playerX) < 70 && Math.abs(p.y - PLAYER_Y) < 90) {
+        state.packages.splice(pi, 1);
+        state.score += 100;
+        showMsg("PAKET DIDAPAT  +100");
+      }
+    }
+
+    // door reached -> mission complete
+    for (var di = state.doors.length - 1; di >= 0; di--) {
+      var d = state.doors[di];
+      if (d.y > PLAYER_Y - 40) {
+        state.doors.splice(di, 1);
+        state.score += 500;
+        state.delivered.push(mission().name);
+        showMsg("TERKIRIM: " + mission().name.toUpperCase() + "  +500");
+        state.mission++;
+        if (state.mission >= MISSIONS.length) {
+          state.won = true;
+          state.score = Math.round(state.score);
+          for (var ci = 0; ci < 90; ci++) {
+            state.confetti.push({ x: 60 + rng() * 600, y: -20 - rng() * 300, vx: (rng() - 0.5) * 120, vy: 120 + rng() * 220, rot: rng() * 6, vr: (rng() - 0.5) * 8, color: ["#ff9f43", "#54a0ff", "#1dd1a1", "#f368e0", "#ff6b81", "#feca57"][ci % 6], s: 8 + rng() * 8 });
+          }
+        } else {
+          state.dist = 0; state.packageSpawned = false; state.doorSpawned = false;
+        }
+      }
+    }
+
+    // collisions
+    if (state.invuln > 0) state.invuln -= DT;
+    if (state.shake > 0) state.shake -= DT;
+    if (state.msgT > 0) state.msgT -= DT;
+    if (state.invuln <= 0) {
+      var playerBox = { x: state.playerX, y: PLAYER_Y, w: 66, h: 108 };
+      for (var oi = state.obstacles.length - 1; oi >= 0; oi--) {
+        var o = state.obstacles[oi];
+        if (collide(playerBox, o)) {
+          state.lives--;
+          state.invuln = 1.6; state.shake = 0.45;
+          // clear nearby danger so the hit does not chain
+          for (var oj = state.obstacles.length - 1; oj >= 0; oj--) {
+            if (Math.abs(state.obstacles[oj].y - PLAYER_Y) < 340) state.obstacles.splice(oj, 1);
+          }
+          if (state.lives <= 0) { state.over = true; showMsg("GAME OVER"); }
+          else showMsg("TABRAKAN! SISA NYAWA " + state.lives);
+          break;
+        }
+      }
+      // near-miss bonus: an obstacle just passed the player in the next lane
+      for (var ni = 0; ni < state.obstacles.length; ni++) {
+        var n = state.obstacles[ni];
+        if (!n.counted && n.y > PLAYER_Y + 60 && Math.abs(n.lane - state.playerLane) === 1) {
+          n.counted = true; state.score += 25; state.nearMiss++;
+        }
+      }
+    }
+  }
+
+  // --- drawing ---
+  function drawHeart(x, y, s, color) {
+    ctx.save(); ctx.translate(x, y); ctx.scale(s / 16, s / 16);
+    ctx.fillStyle = color; ctx.beginPath();
+    ctx.moveTo(0, 5); ctx.bezierCurveTo(-9, -4, -4, -12, 0, -6);
+    ctx.bezierCurveTo(4, -12, 9, -4, 0, 5); ctx.fill(); ctx.restore();
+  }
+
+  function drawBike(x, y, tilt) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(tilt);
+    // headlight beam
+    var grad = ctx.createLinearGradient(0, -30, 0, -260);
+    grad.addColorStop(0, "rgba(255,240,170,0.55)"); grad.addColorStop(1, "rgba(255,240,170,0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.moveTo(-14, -30); ctx.lineTo(14, -30); ctx.lineTo(58, -260); ctx.lineTo(-58, -260); ctx.closePath(); ctx.fill();
+    // bike body
+    ctx.fillStyle = "#2f3542"; ctx.fillRect(-26, -46, 52, 92);
+    ctx.fillStyle = "#ff6b81"; ctx.beginPath(); ctx.moveTo(-26, -46); ctx.lineTo(26, -46); ctx.lineTo(18, 10); ctx.lineTo(-18, 10); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#ffeaa7"; ctx.beginPath(); ctx.arc(0, -48, 9, 0, Math.PI * 2); ctx.fill();
+    // rider
+    ctx.fillStyle = "#f368e0"; ctx.beginPath(); ctx.arc(0, -8, 20, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#2d3436"; ctx.fillRect(-14, -30, 28, 16);
+    // delivery box
+    ctx.fillStyle = "#feca57"; ctx.fillRect(-24, 18, 48, 34);
+    ctx.fillStyle = "#e17055"; ctx.font = "bold 13px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("KILAT", 0, 40);
+    // wheels
+    ctx.fillStyle = "#1e272e";
+    ctx.beginPath(); ctx.arc(-16, 52, 13, 0, Math.PI * 2); ctx.arc(16, 52, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawCar(o) {
+    ctx.save(); ctx.translate(o.x, o.y);
+    ctx.fillStyle = "rgba(0,0,0,0.35)"; ctx.fillRect(-o.w / 2 + 6, -o.h / 2 + 10, o.w - 8, o.h - 8);
+    ctx.fillStyle = o.color;
+    ctx.beginPath(); ctx.roundRect(-o.w / 2, -o.h / 2, o.w, o.h, 18); ctx.fill();
+    ctx.fillStyle = "#aee2ff";
+    ctx.beginPath(); ctx.roundRect(-o.w / 2 + 12, -o.h / 2 + 26, o.w - 24, 34, 8); ctx.fill();
+    ctx.beginPath(); ctx.roundRect(-o.w / 2 + 12, o.h / 2 - 62, o.w - 24, 30, 8); ctx.fill();
+    ctx.fillStyle = "#ffeaa7";
+    ctx.fillRect(-o.w / 2 + 8, o.h / 2 - 8, 18, 8); ctx.fillRect(o.w / 2 - 26, o.h / 2 - 8, 18, 8);
+    if (o.kind === "bus") {
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      for (var w = 0; w < 4; w++) ctx.fillRect(-o.w / 2 + 10, -o.h / 2 + 70 + w * 44, o.w - 20, 22);
+    }
+    ctx.restore();
+  }
+
+  function draw() {
+    var t = state.time;
+    var progress = Math.min(1, state.totalDist / TOTAL_LENGTH);
+    ctx.save();
+    if (state.shake > 0) ctx.translate((rng() - 0.5) * 14 * state.shake * 2, (rng() - 0.5) * 14 * state.shake * 2);
+
+    // sunset sky
+    var sky = ctx.createLinearGradient(0, 0, 0, 620);
+    sky.addColorStop(0, "#2c1a4d"); sky.addColorStop(0.45, "#b83b5e"); sky.addColorStop(0.75, "#f3814d"); sky.addColorStop(1, "#feca57");
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, 620);
+    // sun sinking as the day ends
+    var sunY = 190 + progress * 260;
+    var sun = ctx.createRadialGradient(360, sunY, 10, 360, sunY, 130);
+    sun.addColorStop(0, "rgba(255,236,170,1)"); sun.addColorStop(0.5, "rgba(255,159,67,0.85)"); sun.addColorStop(1, "rgba(255,159,67,0)");
+    ctx.fillStyle = sun; ctx.beginPath(); ctx.arc(360, sunY, 130, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#fff3b0"; ctx.beginPath(); ctx.arc(360, sunY, 58, 0, Math.PI * 2); ctx.fill();
+
+    // city silhouette + neon shop signs
+    for (var b = 0; b < state.buildings.length; b++) {
+      var bd = state.buildings[b];
+      var bx = bd.side === "L" ? 0 : W - 84;
+      ctx.fillStyle = bd.side === "L" ? "#241533" : "#1d1030";
+      ctx.fillRect(bx, bd.y, 84, bd.h);
+      ctx.fillStyle = "#ffd32a";
+      for (var wy = 0; wy < 3; wy++) for (var wx = 0; wx < 2; wx++) {
+        if ((wy * 2 + wx + b) % 3 !== 0) ctx.fillRect(bx + 12 + wx * 34, bd.y + 16 + wy * 34, 18, 22);
+      }
+    }
+    // neon sign of the current mission, on both sides
+    var m = MISSIONS[Math.min(state.mission, MISSIONS.length - 1)];
+    ctx.save();
+    ctx.shadowColor = m.color; ctx.shadowBlur = 22;
+    ctx.fillStyle = m.color; ctx.font = "bold 26px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(m.sign, 48, 300); ctx.fillText(m.sign, W - 48, 420);
+    ctx.restore();
+    ctx.save();
+    ctx.translate(48, 300); ctx.rotate(-Math.PI / 2); ctx.restore();
+
+    // road
+    ctx.fillStyle = "#2b2d42"; ctx.fillRect(ROAD_LEFT, 0, ROAD_RIGHT - ROAD_LEFT, H);
+    ctx.fillStyle = "#feca57";
+    ctx.fillRect(ROAD_LEFT - 8, 0, 8, H); ctx.fillRect(ROAD_RIGHT, 0, 8, H);
+    // scrolling lane dashes
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    var dashOff = (state.totalDist * 1.0) % 90;
+    for (var d = -1; d < 16; d++) {
+      var dy = d * 90 + dashOff;
+      ctx.fillRect(273 - 4, dy, 8, 46); ctx.fillRect(447 - 4, dy, 8, 46);
+    }
+
+    // glowing delivery door
+    for (var di = 0; di < state.doors.length; di++) {
+      var door = state.doors[di];
+      ctx.save();
+      ctx.shadowColor = "#1dd1a1"; ctx.shadowBlur = 30;
+      ctx.fillStyle = "#1dd1a1";
+      ctx.beginPath(); ctx.roundRect(door.x - door.w / 2, door.y - door.h / 2, door.w, door.h, 20); ctx.fill();
+      ctx.shadowBlur = 0; ctx.fillStyle = "#0b1f17";
+      ctx.font = "bold 34px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("ANTAR KE SINI", door.x, door.y + 12);
+      ctx.restore();
+    }
+
+    // glowing packages
+    for (var pi = 0; pi < state.packages.length; pi++) {
+      var p = state.packages[pi];
+      var bob = Math.sin(p.bob) * 6;
+      ctx.save();
+      ctx.shadowColor = "#feca57"; ctx.shadowBlur = 26;
+      ctx.fillStyle = "#feca57";
+      ctx.beginPath(); ctx.roundRect(p.x - 30, p.y - 30 + bob, 60, 60, 10); ctx.fill();
+      ctx.shadowBlur = 0; ctx.strokeStyle = "#e17055"; ctx.lineWidth = 5;
+      ctx.strokeRect(p.x - 30, p.y - 30 + bob, 60, 60);
+      ctx.beginPath(); ctx.moveTo(p.x, p.y - 30 + bob); ctx.lineTo(p.x, p.y + 30 + bob); ctx.stroke();
+      ctx.fillStyle = "#7b2d0e"; ctx.font = "bold 15px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("PAKET", p.x, p.y + 52 + bob);
+      ctx.restore();
+    }
+
+    // obstacles
+    for (var oi = 0; oi < state.obstacles.length; oi++) {
+      var o = state.obstacles[oi];
+      if (o.kind === "hole") {
+        ctx.fillStyle = "#14181f";
+        ctx.beginPath(); ctx.ellipse(o.x, o.y, o.w / 2, o.h / 2, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = "#f5c542"; ctx.lineWidth = 4; ctx.setLineDash([8, 8]);
+        ctx.beginPath(); ctx.ellipse(o.x, o.y, o.w / 2 + 8, o.h / 2 + 8, 0, 0, Math.PI * 2); ctx.stroke();
+        ctx.setLineDash([]);
+      } else drawCar(o);
+    }
+
+    // player (blink while invulnerable)
+    if (!(state.invuln > 0 && Math.floor(t * 12) % 2 === 0)) {
+      var tilt = (LANES[state.playerLane] - state.playerX) * 0.0012;
+      drawBike(state.playerX, PLAYER_Y, tilt);
+    }
+
+    // confetti on win
+    for (var ci = 0; ci < state.confetti.length; ci++) {
+      var cf = state.confetti[ci];
+      ctx.save(); ctx.translate(cf.x, cf.y); ctx.rotate(cf.rot);
+      ctx.fillStyle = cf.color; ctx.fillRect(-cf.s / 2, -cf.s / 2, cf.s, cf.s * 0.6); ctx.restore();
+    }
+
+    // ---- HUD: readable on video ----
+    ctx.textAlign = "left";
+    // lives, top-left
+    ctx.fillStyle = "rgba(10,6,24,0.55)";
+    ctx.beginPath(); ctx.roundRect(16, 16, 150, 56, 14); ctx.fill();
+    for (var li = 0; li < 3; li++) drawHeart(48 + li * 46, 44, 30, li < state.lives ? "#ff6b81" : "rgba(255,255,255,0.25)");
+    // score, top-center
+    ctx.fillStyle = "rgba(10,6,24,0.55)";
+    ctx.beginPath(); ctx.roundRect(250, 16, 220, 76, 14); ctx.fill();
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 44px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(String(Math.round(state.score)), 360, 66);
+    ctx.fillStyle = "#feca57"; ctx.font = "bold 17px sans-serif";
+    ctx.fillText("SKOR", 360, 86);
+    // mission, top-right
+    ctx.fillStyle = "rgba(10,6,24,0.55)";
+    ctx.beginPath(); ctx.roundRect(554, 16, 150, 56, 14); ctx.fill();
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("MISI " + (Math.min(state.mission + 1, 5)) + "/5", 629, 52);
+    // sun bar (sunset progress), under the score
+    ctx.fillStyle = "rgba(10,6,24,0.55)";
+    ctx.beginPath(); ctx.roundRect(250, 100, 220, 26, 13); ctx.fill();
+    var barGrad = ctx.createLinearGradient(250, 0, 470, 0);
+    barGrad.addColorStop(0, "#feca57"); barGrad.addColorStop(1, "#ff6b81");
+    ctx.fillStyle = barGrad;
+    ctx.beginPath(); ctx.roundRect(254, 104, 212 * progress, 18, 9); ctx.fill();
+    ctx.fillStyle = "#fff3b0"; ctx.beginPath(); ctx.arc(254 + 212 * progress, 113, 11, 0, Math.PI * 2); ctx.fill();
+    // mission name banner
+    ctx.fillStyle = "rgba(10,6,24,0.55)";
+    ctx.beginPath(); ctx.roundRect(190, 138, 340, 44, 12); ctx.fill();
+    ctx.fillStyle = m.color; ctx.font = "bold 24px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(m.name.toUpperCase() + "  •  " + m.sign, 360, 168);
+    // toast message
+    if (state.msgT > 0) {
+      ctx.globalAlpha = Math.min(1, state.msgT);
+      ctx.fillStyle = "rgba(10,6,24,0.75)";
+      var mw = ctx.measureText(state.msg).width + 48;
+      ctx.beginPath(); ctx.roundRect(360 - mw / 2, 560, mw, 58, 14); ctx.fill();
+      ctx.fillStyle = "#ffffff"; ctx.font = "bold 28px sans-serif";
+      ctx.fillText(state.msg, 360, 598);
+      ctx.globalAlpha = 1;
+    }
+    // win / game-over overlays
+    if (state.won) {
+      ctx.fillStyle = "rgba(10,6,24,0.72)"; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#feca57"; ctx.font = "bold 72px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("MISI SELESAI", 360, 520);
+      ctx.fillStyle = "#ffffff"; ctx.font = "bold 40px sans-serif";
+      ctx.fillText("Semua paket sampai", 360, 600);
+      ctx.fillText("sebelum gelap.", 360, 650);
+      ctx.fillStyle = "#1dd1a1"; ctx.font = "bold 54px sans-serif";
+      ctx.fillText("SKOR " + Math.round(state.score), 360, 760);
+      ctx.fillStyle = "#ffffff"; ctx.font = "26px sans-serif";
+      ctx.fillText("POSKILAT  •  engine RUSHLINE", 360, 830);
+    } else if (state.over) {
+      ctx.fillStyle = "rgba(10,6,24,0.72)"; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#ff6b81"; ctx.font = "bold 64px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("GAME OVER", 360, 560);
+      ctx.fillStyle = "#ffffff"; ctx.font = "bold 40px sans-serif";
+      ctx.fillText("SKOR " + Math.round(state.score), 360, 640);
+      ctx.font = "26px sans-serif";
+      ctx.fillText("Tekan R untuk main lagi", 360, 700);
+    }
+    // demo badge (only in demo mode, so footage is honest about it)
+    if (DEMO) {
+      ctx.fillStyle = "rgba(10,6,24,0.6)";
+      ctx.beginPath(); ctx.roundRect(16, H - 56, 250, 40, 10); ctx.fill();
+      ctx.fillStyle = "#1dd1a1"; ctx.font = "bold 20px sans-serif"; ctx.textAlign = "left";
+      ctx.fillText("▶ DEMO • AUTOPILOT", 30, H - 29);
+    }
+    ctx.restore();
+  }
+
+  // --- main loop: fixed-step accumulator ---
+  var last = performance.now();
+  var acc = 0;
+  function frame(now) {
+    var dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    acc += dt;
+    var steps = 0;
+    while (acc >= DT && steps < 5) { update(); acc -= DT; steps++; }
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  // --- controls ---
+  function move(dir) {
+    if (state.won || state.over) return;
+    state.playerLane = Math.max(0, Math.min(2, state.playerLane + dir));
+  }
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") move(-1);
+    if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") move(1);
+    if (e.key === "r" || e.key === "R") reset();
+  });
+  var touchX = null;
+  canvas.addEventListener("touchstart", function (e) { touchX = e.touches[0].clientX; }, { passive: true });
+  canvas.addEventListener("touchend", function (e) {
+    if (touchX === null) return;
+    var dx = e.changedTouches[0].clientX - touchX;
+    if (Math.abs(dx) > 30) move(dx > 0 ? 1 : -1);
+    touchX = null;
+  }, { passive: true });
+  canvas.addEventListener("click", function () { if (state.over || state.won) reset(); });
+
+  // --- probe for the capture harness (read-only state) ---
+  window.__POSKILAT__ = {
+    version: 1, demo: DEMO, seed: SEED,
+    state: function () {
+      return { mission: state.mission, score: Math.round(state.score), lives: state.lives,
+        dist: Math.round(state.dist), totalDist: Math.round(state.totalDist),
+        won: state.won, over: state.over, time: Math.round(state.time * 100) / 100,
+        delivered: state.delivered.slice() };
+    }
+  };
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
