@@ -76,7 +76,7 @@
 
   function mission() { return MISSIONS[state.mission]; }
   function speed() { return SPEED_BASE + state.mission * 40; }
-  function spawnInterval() { return Math.max(0.34, 0.62 - state.mission * 0.06); }
+  function spawnInterval() { return Math.max(0.5, 0.78 - state.mission * 0.05); }
 
   // --- spawning: never block all 3 lanes in one band, so a perfect run always exists ---
   function spawnRow() {
@@ -86,13 +86,15 @@
       var j = Math.floor(rng() * (i + 1));
       var t = lanes[i]; lanes[i] = lanes[j]; lanes[j] = t;
     }
-    var count = rng() < 0.55 ? 1 : 2; // 1 or 2 obstacles, always one lane free
+    var count = 1; // one obstacle per row: two free lanes always, so a
+    // perfect run is always possible (two-obstacle rows could wall all
+    // three lanes at once when rows overlap in time)
     for (var k = 0; k < count; k++) {
       var lane = lanes[k];
       var roll = rng();
       var ob;
-      if (roll < 0.55) ob = { kind: "car", w: 118, h: 185, v: 60 + rng() * 90, color: ["#e84118", "#0097e6", "#e1b12c", "#8e44ad"][Math.floor(rng() * 4)] };
-      else if (roll < 0.8) ob = { kind: "bus", w: 128, h: 265, v: 40 + rng() * 50, color: "#273c75" };
+      if (roll < 0.65) ob = { kind: "car", w: 118, h: 185, v: 60 + rng() * 90, color: ["#e84118", "#0097e6", "#e1b12c", "#8e44ad"][Math.floor(rng() * 4)] };
+      else if (roll < 0.85) ob = { kind: "bus", w: 128, h: 265, v: 40 + rng() * 50, color: "#273c75" };
       else ob = { kind: "hole", w: 112, h: 58, v: 0, color: "#1e272e" };
       ob.lane = lane; ob.x = LANES[lane]; ob.y = -160 - rng() * 120;
       state.obstacles.push(ob);
@@ -100,39 +102,112 @@
   }
 
   // --- autopilot: pure function of state, no randomness — deterministic ---
+  // Receding-horizon beam search: simulate 1.2s ahead (0.1s steps) for every
+  // lane sequence, with the player's real movement (950 px/s toward the
+  // target lane) and the obstacles' real motion. A path dies on the same
+  // collision geometry the game uses, checked at mid- and end-of-step so a
+  // fast crossing cannot tunnel through an obstacle. Rank surviving paths by
+  // packages collected, then safety margin, then fewest lane changes; take
+  // the best path's first move. Re-planned every tick from the true state,
+  // so it never commits to a stale dodge — and it leaves a lane long before
+  // the escape routes close, which a purely reactive dodger cannot do.
   function autopilot() {
-    function clearance(lane) {
-      var best = 9999;
-      for (var i = 0; i < state.obstacles.length; i++) {
-        var o = state.obstacles[i];
-        if (o.lane !== lane) continue;
-        var dy = (o.y + o.h / 2) - PLAYER_Y;
-        if (dy > -140 && dy < best) best = dy;
+    var STEP = 0.1, HORIZON = 12, BEAM = 40;
+    var spd = speed();
+    var obs = [];
+    for (var i = 0; i < state.obstacles.length; i++) {
+      var o = state.obstacles[i];
+      obs.push({ x: LANES[o.lane], y: o.y, w: o.w, h: o.h, v: o.v || 0 });
+    }
+    var pkgs = [];
+    for (var j = 0; j < state.packages.length; j++) {
+      var p = state.packages[j];
+      pkgs.push({ x: LANES[p.lane], y: p.y });
+    }
+    function hit(px, o) {
+      return Math.abs(px - o.x) < (66 + o.w) / 2 - 14 &&
+             Math.abs(PLAYER_Y - o.y) < (108 + o.h) / 2 - 14;
+    }
+    var beam = [{ x: state.playerX, lane: state.playerLane, steps: 0, pkgs: 0,
+                  margin: 9999, moves: 0, first: state.playerLane, got: {} }];
+    for (var s = 0; s < HORIZON; s++) {
+      var next = [];
+      for (var b = 0; b < beam.length; b++) {
+        var path = beam[b];
+        for (var l = 0; l < 3; l++) {
+          var tx = LANES[l];
+          var dx = tx - path.x;
+          var mx = Math.max(-95, Math.min(95, dx));
+          var nx = path.x + mx;
+          var midX = path.x + mx / 2;
+          var dead = false, minGap = path.margin, gotPkgs = path.pkgs;
+          var got = path.got;
+          for (var k = 0; k < obs.length; k++) {
+            var o = obs[k];
+            var oyEnd = o.y + (spd - o.v) * STEP * (s + 1);
+            var oyMid = o.y + (spd - o.v) * STEP * (s + 0.5);
+            if (hit(nx, { x: o.x, y: oyEnd, w: o.w, h: o.h }) ||
+                hit(midX, { x: o.x, y: oyMid, w: o.w, h: o.h })) { dead = true; break; }
+            if (Math.abs(nx - o.x) < 220) {
+              var gap = Math.abs(PLAYER_Y - oyEnd) - (108 + o.h) / 2;
+              if (gap < minGap) minGap = gap;
+            }
+          }
+          if (dead) continue;
+          for (var q = 0; q < pkgs.length; q++) {
+            if (got[q]) continue;
+            var pyEnd = pkgs[q].y + spd * STEP * (s + 1);
+            if (Math.abs(nx - pkgs[q].x) < 70 && Math.abs(pyEnd - PLAYER_Y) < 90) {
+              gotPkgs++;
+              if (got === path.got) got = Object.assign({}, got);
+              got[q] = true;
+            }
+          }
+          next.push({ x: nx, lane: l, steps: s + 1, pkgs: gotPkgs, margin: minGap,
+                      moves: path.moves + (l !== path.lane ? 1 : 0),
+                      first: s === 0 ? l : path.first, got: got });
+        }
       }
-      return best;
-    }
-    function packageLane() {
-      for (var i = 0; i < state.packages.length; i++) {
-        var p = state.packages[i];
-        var dy = p.y - PLAYER_Y;
-        if (dy > -500 && dy < 60) return p.lane;
+      if (next.length === 0) break; // no path survives this deep
+      next.sort(function (a, b) {
+        if (b.pkgs !== a.pkgs) return b.pkgs - a.pkgs;
+        if (b.margin !== a.margin) return b.margin - a.margin;
+        return a.moves - b.moves;
+      });
+      var seen = {};
+      var pruned = [];
+      for (var n = 0; n < next.length && pruned.length < BEAM; n++) {
+        var key = next[n].lane + ":" + Math.round(next[n].x / 25);
+        if (seen[key]) continue;
+        seen[key] = true;
+        pruned.push(next[n]);
       }
-      return -1;
+      beam = pruned;
     }
-    var cur = state.playerLane;
-    var curClear = clearance(cur);
-    var pkg = packageLane();
-    if (pkg >= 0 && pkg !== cur && clearance(pkg) > 260) { state.playerLane = pkg; return; }
-    if (curClear > 380) return; // current lane is safe, stay
-    var bestLane = cur, bestScore = curClear;
-    for (var l = 0; l < 3; l++) {
-      if (l === cur) continue;
-      var c = clearance(l);
-      var score = c + (l === pkg ? 500 : 0);
-      if (score > bestScore + 40) { bestScore = score; bestLane = l; }
+    if (beam.length === 0) return; // nowhere to go; hold position
+    beam.sort(function (a, b) {
+      if (b.steps !== a.steps) return b.steps - a.steps;
+      if (b.pkgs !== a.pkgs) return b.pkgs - a.pkgs;
+      if (b.margin !== a.margin) return b.margin - a.margin;
+      return a.moves - b.moves;
+    });
+    var best = beam[0];
+    // Hysteresis: only change the current target when the new plan is
+    // clearly better — survives longer, collects a package the current
+    // plan misses, or is much safer. Without this the target flip-flops
+    // between ticks on margin noise and the player dies mid-crossing.
+    var keep = null;
+    for (var ki = 0; ki < beam.length; ki++) {
+      if (beam[ki].first === state.playerLane) { keep = beam[ki]; break; }
     }
-    // only switch if the target lane is clear close-up (no side-swipe)
-    if (bestLane !== cur && clearance(bestLane) > 230) state.playerLane = bestLane;
+    if (keep && best.first !== state.playerLane) {
+      var better = best.steps > keep.steps ||
+                   (best.steps === keep.steps && best.pkgs > keep.pkgs) ||
+                   (best.steps === keep.steps && best.pkgs === keep.pkgs &&
+                    best.margin > keep.margin + 150);
+      if (!better) return; // keep the current target
+    }
+    state.playerLane = best.first;
   }
 
   function collide(a, b) {
@@ -316,7 +391,9 @@
 
   function draw() {
     var t = state.time;
-    var progress = Math.min(1, state.totalDist / TOTAL_LENGTH);
+    var doneLen = 0;
+    for (var ci = 0; ci < state.mission; ci++) doneLen += MISSIONS[ci].length;
+    var progress = Math.min(1, (doneLen + state.dist) / TOTAL_LENGTH);
     ctx.save();
     if (state.shake > 0) ctx.translate((rng() - 0.5) * 14 * state.shake * 2, (rng() - 0.5) * 14 * state.shake * 2);
 
@@ -449,8 +526,8 @@
     ctx.beginPath(); ctx.roundRect(190, 138, 340, 44, 12); ctx.fill();
     ctx.fillStyle = m.color; ctx.font = "bold 24px sans-serif"; ctx.textAlign = "center";
     ctx.fillText(m.name.toUpperCase() + "  •  " + m.sign, 360, 168);
-    // toast message
-    if (state.msgT > 0) {
+    // toast message (hidden under the win / game-over overlay)
+    if (state.msgT > 0 && !state.won && !state.over) {
       ctx.globalAlpha = Math.min(1, state.msgT);
       ctx.fillStyle = "rgba(10,6,24,0.75)";
       var mw = ctx.measureText(state.msg).width + 48;
